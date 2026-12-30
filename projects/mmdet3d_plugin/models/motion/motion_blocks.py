@@ -16,6 +16,7 @@ from mmcv.cnn.bricks.registry import (
 
 from projects.mmdet3d_plugin.core.box3d import *
 from ..blocks import linear_relu_ln
+from .safety_utils import env_flag, risk_stratified_topk
 
 
 @PLUGIN_LAYERS.register_module()
@@ -1027,6 +1028,10 @@ class LatLonPredModuleV13(BaseModule):
                 dist = (path_vocab - target_path[:, None]) ** 2
                 dist = dist.sum((-2, -1)) * self.config.path_sigmas[self.decoder_idx]
                 topk_path_scores, topk_path_indices = torch.topk(-dist, self.config.path_filter_num[self.decoder_idx], dim=1)
+            elif env_flag("SPARSEDRIVE_RISK_STRATIFIED"):
+                topk_path_scores, topk_path_indices = risk_stratified_topk(
+                    path_scores, path_vocab, filter_num[0], mode="path"
+                )
             else:
                 topk_path_scores, topk_path_indices = torch.topk(path_scores, filter_num[0], dim=1)
             filter_path_embed = torch.gather(path_embed, 1, topk_path_indices.unsqueeze(-1).expand(-1, -1, path_embed.shape[-1]))
@@ -1043,6 +1048,10 @@ class LatLonPredModuleV13(BaseModule):
                 dist = (vel_vocab - target_vel[:, None]).abs()
                 dist = dist.sum(-1) * self.velocity_sigmas[self.decoder_idx]
                 topk_vel_scores, topk_vel_indices  = torch.topk(-dist, filter_num[1], dim=1)
+            elif env_flag("SPARSEDRIVE_RISK_STRATIFIED"):
+                topk_vel_scores, topk_vel_indices = risk_stratified_topk(
+                    vel_scores, vel_vocab, filter_num[1], mode="vel"
+                )
             else:
                 topk_vel_scores, topk_vel_indices = torch.topk(vel_scores, filter_num[1], dim=1)
             filter_vel_embed = torch.gather(vel_embed, 1, topk_vel_indices.unsqueeze(-1).expand(-1, -1, vel_embed.shape[-1]))

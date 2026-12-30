@@ -12,6 +12,7 @@ from projects.mmdet3d_plugin.models.detection3d.decoder import *
 from projects.mmdet3d_plugin.datasets.utils import box3d_to_corners
 from projects.mmdet3d_plugin.datasets.b2d_3d_dataset import Discrete_Actions_DICT
 from .rescore_utils import *
+from .safety_utils import compute_soft_safety_scores, env_flag, env_float
 
 @BBOX_CODERS.register_module()
 class SparseBox3DMotionDecoder(SparseBox3DDecoder):
@@ -1267,7 +1268,7 @@ class V13LatLonTrajDecoder(object):
         if self.lat_key == "lat" and self.lon_key == "lon":
             output = self.decode_v1(det_output, motion_output, planning_results, output)
         if self.lat_key == "traj" and self.lon_key == "traj":
-            output = self.decode_v2(det_output, motion_output, planning_results, output, all_planning_results=planning_output["planning_results"])
+            output = self.decode_v2(det_output, motion_output, planning_results, output, all_planning_results=planning_output["planning_results"], data=data)
         if self.lat_key == "lat" and self.lon_key == "traj":
             output = self.decode_v3(det_output, motion_output, planning_results, output)
         if self.lat_key == "traj_f" and self.lon_key == "traj_f":
@@ -1317,8 +1318,27 @@ class V13LatLonTrajDecoder(object):
 
         return output
 
+    @staticmethod
+    def _get_prev_traj_local(data, b, ref):
+        """Fetch ``data["prev_traj_local"]`` for batch item ``b`` as a ``[T, 2]``
+        tensor on ``ref``'s device, or ``None`` if absent / shape-mismatched."""
+        if not isinstance(data, dict):
+            return None
+        prev = data.get("prev_traj_local", None)
+        if prev is None:
+            return None
+        if isinstance(prev, (list, tuple)):
+            if len(prev) == 0:
+                return None
+            prev = prev[b] if len(prev) > b else prev[0]
+        prev = torch.as_tensor(prev)
+        if prev.dim() == 3:
+            prev = prev[b] if prev.shape[0] > b else prev[0]
+        if prev.shape != ref.shape[-2:]:
+            return None
+        return prev.to(device=ref.device, dtype=torch.float32)
 
-    def decode_v2(self, det_output, motion_output, planning_results, output, all_planning_results=None):
+    def decode_v2(self, det_output, motion_output, planning_results, output, all_planning_results=None, data=None):
         # [FAILURE_ANALYSIS_INSTRUMENTATION]
         lat_reg = planning_results["lat_anchor_filter"]
         lon_reg = planning_results["lon_anchor_filter"]
@@ -1341,7 +1361,35 @@ class V13LatLonTrajDecoder(object):
             )
             traj_mode_idx = traj_cls.argmax(dim=-1)
         rescore_col_masks = [None] * bs
-        if self.rescore:
+        soft_safety = self.rescore and env_flag("SPARSEDRIVE_SOFT_SAFETY")
+        soft_scores = [None] * bs
+        soft_col_risks = [None] * bs
+        if soft_safety:
+            traj_anchor = planning_results["traj_reg"][0].unflatten(0, (num_lat_mode, num_lon_mode))
+            traj_anchor_mask = planning_results["traj_reg_mask"][0].unflatten(0, (num_lat_mode, num_lon_mode))
+            traj_anchor_mask[:] = True
+            col_mask = get_col_mask(traj_anchor, traj_anchor_mask, det_output, motion_output, self.rescore_thresh)
+            soft_kwargs = dict(
+                lambda_col=env_float("SPARSEDRIVE_LAMBDA_COL", 10.0),
+                col_gamma=env_float("SPARSEDRIVE_COL_GAMMA", 0.5),
+                lambda_temp=env_float("SPARSEDRIVE_LAMBDA_TEMP", 0.05),
+                brake_tiebreak=env_float("SPARSEDRIVE_BRAKE_TIEBREAK", 0.02),
+            )
+            for b in range(bs):
+                # col_mask[b]: [lat, lon, num_agents, T] -> step_col: [M, rescore_step]
+                step_col = col_mask[b][..., :self.rescore_step].any(dim=-2).flatten(0, 1).float()
+                rescore_col_masks[b] = step_col.any(dim=-1).detach().cpu().bool()
+                soft_score, col_risk = compute_soft_safety_scores(
+                    traj_cls[b],
+                    traj_reg[b],
+                    step_col,
+                    prev_traj_local=self._get_prev_traj_local(data, b, traj_reg[b]),
+                    **soft_kwargs,
+                )
+                traj_mode_idx[b] = soft_score.argmax(dim=-1)
+                soft_scores[b] = soft_score
+                soft_col_risks[b] = col_risk
+        elif self.rescore:
             traj_anchor = planning_results["traj_reg"][0].unflatten(0, (num_lat_mode, num_lon_mode))
             traj_anchor_mask = planning_results["traj_reg_mask"][0].unflatten(0, (num_lat_mode, num_lon_mode))
             traj_anchor_mask[:] = True
@@ -1397,7 +1445,10 @@ class V13LatLonTrajDecoder(object):
                 "selected_row_final": int(row),
                 "selected_col_final": int(col),
             }
-        
+            if soft_safety:
+                output[b]["debug_intermediates"]["fine_soft_score"] = soft_scores[b].detach().cpu().float()
+                output[b]["debug_intermediates"]["fine_col_risk"] = soft_col_risks[b].detach().cpu().half()
+
         return output
 
     def decode_v3(self, det_output, motion_output, planning_results, output):

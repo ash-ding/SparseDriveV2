@@ -75,6 +75,9 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
         self.save_name = path_to_conf_file.split('+')[2]
         self.gpu_rank = int(path_to_conf_file.split('+')[3])
         self.step = -1
+        # [PHASE0_SOFT_SAFETY] previous selected trajectory (prev lidar frame) for temporal smoothness
+        self.prev_traj_final = None
+        self.prev_lidar2global = None
         self.wall_start = time.time()
         self.initialized = False
         cfg = Config.fromfile(self.config_path)
@@ -495,6 +498,11 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
             if key != 'img_metas':
                 if torch.is_tensor(data):
                     data = data.to(self.device)
+        if os.environ.get("SPARSEDRIVE_SOFT_SAFETY", "0") == "1":
+            prev_local = self._get_prev_traj_local(tick_data["lidar2global"])
+            if prev_local is not None:
+                # [1, T, 2]: batch dim of 1, consumed by V13LatLonTrajDecoder.decode_v2
+                input_data_batch["prev_traj_local"] = torch.from_numpy(prev_local).float().unsqueeze(0).cuda(self.gpu_rank)
         self.clock.count("data")
         output_data_batch = self.model(**input_data_batch)
         self.clock.count("model")
@@ -526,6 +534,16 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
         self.result["control"] = control
         self.result["pid_metadata"] = self.pid_metadata
 
+        traj_final = self.result.get("traj_final", None)
+        if traj_final is not None:
+            self.prev_traj_final = np.asarray(
+                traj_final.detach().cpu().numpy() if torch.is_tensor(traj_final) else traj_final
+            )
+            self.prev_lidar2global = np.array(tick_data["lidar2global"], copy=True)
+        else:
+            self.prev_traj_final = None
+            self.prev_lidar2global = None
+
         metric_info = self.get_metric_info()
         self.metric_info[self.step] = metric_info
 
@@ -541,6 +559,21 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
             self.save(tick_data)
 
         return control
+
+    def _get_prev_traj_local(self, cur_lidar2global, max_ego_shift=5.0):
+        """Transform the previous frame's selected trajectory ([T, 2], previous
+        lidar frame) into the current lidar frame. Returns None if unavailable
+        or if the ego moved >= ``max_ego_shift`` meters (stale / reset)."""
+        if self.prev_traj_final is None or self.prev_lidar2global is None:
+            return None
+        T_prev2cur = np.linalg.inv(cur_lidar2global) @ self.prev_lidar2global
+        if np.linalg.norm(T_prev2cur[:3, 3]) >= max_ego_shift:
+            return None
+        pts = np.asarray(self.prev_traj_final, dtype=np.float64).reshape(-1, 2)
+        pts_h = np.concatenate(
+            [pts, np.zeros((pts.shape[0], 1)), np.ones((pts.shape[0], 1))], axis=1
+        )  # [T, 4] homogeneous [x, y, 0, 1]
+        return (pts_h @ T_prev2cur.T)[:, :2].astype(np.float32)
 
     def save(self, tick_data):
         frame = self.step // self.save_interval
