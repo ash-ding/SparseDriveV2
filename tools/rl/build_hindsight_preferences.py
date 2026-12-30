@@ -60,7 +60,10 @@ DEFAULT_REWARD_WEIGHTS = {
     "w_col": 5.0,
     "w_tl": 4.0,
     "w_prog": 0.5,
-    "w_smooth": 0.2,
+    # Disabled by default: Verify32 forensics showed that smoothness toward
+    # ``prev_traj_local`` penalizes the sudden braking / turning a failure frame
+    # needs. The ``r_smooth`` path is kept; override via ``weights={"w_smooth": x}``.
+    "w_smooth": 0.0,
     "w_lane": 0.1,          # only used when ``lane_ref`` is given
     "col_gamma": 0.85,      # per-step decay of the collision penalty
     "col_clearance": 0.2,   # overlap if clearance < this (m)

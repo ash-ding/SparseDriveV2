@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline hierarchical GRPO / DPO fine-tuning of ``MotionPlanningHeadV13``.
+"""Offline hierarchical GRPO / DPO / SFT fine-tuning of ``MotionPlanningHeadV13``.
 
 Only ``head.motion_plan_head`` is trained (backbone, neck, det and map heads are
 frozen). Inputs are replayed from the per-step RL cache written by
@@ -24,6 +24,11 @@ Design notes
   prevents back-propagating into a previous sample's graph.
 * The model runs in eval mode (no dropout / grid-mask) so that the policy
   equals the reference at step 0.
+* Risk-stratified coarse filtering (``SPARSEDRIVE_RISK_STRATIFIED`` and the
+  ``SPARSEDRIVE_K_*`` quotas) is on by default so the fine candidate pool
+  matches Verify32 inference; disable with ``--no-risk-stratified``.
+* ``--loss-type sft`` is a non-RL ablation: cross-entropy toward the
+  hindsight-best fine candidate (and best max-marginal coarse anchor).
 
 Example
 -------
@@ -59,6 +64,7 @@ from tools.rl.rl_losses import (  # noqa: E402
     fine_candidate_ids,
     hierarchical_dpo_loss,
     hierarchical_grpo_loss,
+    hierarchical_sft_loss,
     marginal_rewards,
     masked_kl,
     match_vocab_ids,
@@ -76,7 +82,8 @@ def parse_args(argv=None):
     p.add_argument("--prefs", required=True, help="hindsight_prefs.pt")
     p.add_argument("--save-dir", default="close_loop_log/save", help="root holding <save_name>/rl_cache")
     p.add_argument("--output-dir", required=True)
-    p.add_argument("--loss-type", choices=["grpo", "dpo"], default="grpo")
+    p.add_argument("--loss-type", choices=["grpo", "dpo", "sft"], default="grpo",
+                   help="sft = non-RL ablation: CE toward the hindsight-best candidate")
     p.add_argument("--lr", type=float, default=5e-5)
     p.add_argument("--weight-decay", type=float, default=0.0)
     p.add_argument("--epochs", type=int, default=5)
@@ -90,11 +97,38 @@ def parse_args(argv=None):
     p.add_argument("--accum-steps", type=int, default=8)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--use-lon-visual", action="store_true")
+    # Verify32 risk-stratified coarse filtering (Python 3.8: no BooleanOptionalAction).
+    p.add_argument("--risk-stratified", dest="risk_stratified", action="store_true", default=True,
+                   help="enable risk-stratified coarse top-k (default: on, matches Verify32)")
+    p.add_argument("--no-risk-stratified", dest="risk_stratified", action="store_false",
+                   help="disable risk-stratified coarse top-k (plain greedy top-k)")
+    p.add_argument("--k-stop", type=int, default=2, help="reserved stop velocity anchors")
+    p.add_argument("--k-slow", type=int, default=3, help="reserved slow velocity anchors")
+    p.add_argument("--k-left", type=int, default=0, help="reserved left-lateral path anchors")
+    p.add_argument("--k-right", type=int, default=0, help="reserved right-lateral path anchors")
     p.add_argument("--gpu", type=int, default=0)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--log-interval", type=int, default=20)
     p.add_argument("--max-samples", type=int, default=None)
     return p.parse_args(argv)
+
+
+def apply_risk_stratified_env(args, environ=None):
+    """Export the risk-stratified coarse-filter flags read by
+    ``LatLonPredModuleV13`` so the fine candidate pool seen during reference
+    caching and training matches Verify32 inference. With
+    ``--no-risk-stratified`` the flag is forced to ``"0"`` so an inherited
+    shell environment cannot silently enable it."""
+    environ = os.environ if environ is None else environ
+    if args.risk_stratified:
+        environ["SPARSEDRIVE_RISK_STRATIFIED"] = "1"
+        environ["SPARSEDRIVE_K_STOP"] = str(args.k_stop)
+        environ["SPARSEDRIVE_K_SLOW"] = str(args.k_slow)
+        environ["SPARSEDRIVE_K_LEFT"] = str(args.k_left)
+        environ["SPARSEDRIVE_K_RIGHT"] = str(args.k_right)
+    else:
+        environ["SPARSEDRIVE_RISK_STRATIFIED"] = "0"
+    return environ
 
 
 # ---------------------------------------------------------------------------
@@ -328,6 +362,12 @@ def main(argv=None):
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     os.makedirs(args.output_dir, exist_ok=True)
+    apply_risk_stratified_env(args)  # before reference caching and training
+    if args.risk_stratified:
+        print(f"[init] risk-stratified coarse filtering ON (k_stop={args.k_stop} k_slow={args.k_slow} "
+              f"k_left={args.k_left} k_right={args.k_right})")
+    else:
+        print("[init] risk-stratified coarse filtering OFF")
     device = torch.device(f"cuda:{args.gpu}")
     torch.cuda.set_device(device)
 
@@ -392,6 +432,11 @@ def main(argv=None):
                                                      args.temperature, ref_mask=ref_mask)
                     for k, v in m.items():
                         meters[k].append(float(v))
+                elif args.loss_type == "sft":
+                    loss, m = hierarchical_sft_loss(pt["traj_cls"], rewards, ref_fine, args.kl_beta,
+                                                    args.temperature, ref_mask=ref_mask)
+                    for k, v in m.items():
+                        meters[k].append(float(v))
                 else:
                     loss = pt["traj_cls"].sum() * 0.0
                     masked_r = rewards.masked_fill(~ref_mask, float("-inf"))
@@ -410,10 +455,15 @@ def main(argv=None):
                         (torch.softmax(pt["traj_cls"] / args.temperature, -1) * rewards).sum()))
                 if args.coarse_weight > 0:
                     # Max-marginal rewards of the full vocab, gathered by anchor id.
+                    # SFT uses CE toward the best marginal anchor; GRPO/DPO use coarse GRPO.
                     vocab_r = {"lat": s["_lat_r"].to(device), "lon": s["_lon_r"].to(device)}
                     for k_term, (br, logits, ref_logits, mask, ids) in enumerate(coarse_terms(pt, ref, device)):
-                        c_loss, c_m = hierarchical_grpo_loss(logits, ref_logits, vocab_r[br][ids], args.kl_beta,
-                                                             args.temperature, ref_mask=mask)
+                        if args.loss_type == "sft":
+                            c_loss, c_m = hierarchical_sft_loss(logits, vocab_r[br][ids], ref_logits, args.kl_beta,
+                                                                args.temperature, ref_mask=mask)
+                        else:
+                            c_loss, c_m = hierarchical_grpo_loss(logits, ref_logits, vocab_r[br][ids],
+                                                                 args.kl_beta, args.temperature, ref_mask=mask)
                         loss = loss + args.coarse_weight * c_loss
                         for k, v in c_m.items():
                             meters[f"s{k_term // 2}_{br}_{k}"].append(float(v))

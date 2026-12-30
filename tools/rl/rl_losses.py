@@ -1,4 +1,4 @@
-"""Hierarchical trajectory GRPO / DPO losses (Phase 1, Module 3).
+"""Hierarchical trajectory GRPO / DPO / SFT losses (Phase 1, Module 3).
 
 Pure PyTorch (no MMCV), unit-tested in ``tests/test_phase1_rl.py``.
 
@@ -21,6 +21,7 @@ __all__ = [
     "masked_kl",
     "hierarchical_grpo_loss",
     "hierarchical_dpo_loss",
+    "hierarchical_sft_loss",
     "marginal_rewards",
     "coarse_marginal_grpo_loss",
     "match_vocab_ids",
@@ -90,6 +91,44 @@ def hierarchical_grpo_loss(
     loss = pg_loss + kl_beta * kl
     metrics = {
         "pg_loss": pg_loss.detach(),
+        "kl": kl.detach(),
+        "expected_reward": (p * rewards).sum(dim=-1).mean().detach(),
+    }
+    return loss, metrics
+
+
+def hierarchical_sft_loss(
+    logits: torch.Tensor,
+    rewards: torch.Tensor,
+    ref_logits: Optional[torch.Tensor] = None,
+    kl_beta: float = 0.0,
+    temperature: float = 1.0,
+    ref_mask: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    """Non-RL supervised ablation: cross-entropy toward the single
+    hindsight-best candidate ``rewards.argmax(-1)``, plus an optional
+    ``kl_beta * KL(pi || pi_ref)`` (masked by ``ref_mask``) when ``ref_logits``
+    is given and ``kl_beta > 0``.
+
+    Args:
+        logits / rewards / ref_logits: ``[B, M]``.
+
+    Returns ``(loss, metrics)`` with ``sft_ce``, ``kl``, ``expected_reward``
+    (same interface as ``hierarchical_grpo_loss``).
+    """
+    rewards = rewards.float().detach()
+    target = rewards.argmax(dim=-1)
+    scaled = logits.float() / temperature
+    ce = F.cross_entropy(scaled, target)
+    if ref_logits is not None and kl_beta > 0:
+        kl = masked_kl(logits, ref_logits, ref_mask, temperature).mean()
+        loss = ce + kl_beta * kl
+    else:
+        kl = torch.zeros((), device=logits.device)
+        loss = ce
+    p = F.softmax(scaled, dim=-1)
+    metrics = {
+        "sft_ce": ce.detach(),
         "kl": kl.detach(),
         "expected_reward": (p * rewards).sum(dim=-1).mean().detach(),
     }

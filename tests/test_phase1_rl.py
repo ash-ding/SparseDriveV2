@@ -9,6 +9,7 @@ import math
 import os
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from unittest import mock
 
 import numpy as np
@@ -250,7 +251,11 @@ class TestHindsightRewards(unittest.TestCase):
         trajs = straight_trajs([2.0, 5.0])
         no = (torch.zeros(0, 6, 2), torch.zeros(0), torch.zeros(0, 6, dtype=torch.bool))
         prev = straight_trajs([5.0])[0]
+        # w_smooth defaults to 0.0 (Verify32): the term is inert unless overridden.
         _, comps = prefs.compute_hindsight_rewards(trajs, *no, prev_traj_local=prev)
+        self.assertEqual(float(comps["r_smooth"].abs().max()), 0.0)
+        _, comps = prefs.compute_hindsight_rewards(trajs, *no, prev_traj_local=prev,
+                                                   weights={"w_smooth": 0.2})
         self.assertEqual(float(comps["r_smooth"][1]), 0.0)
         self.assertLess(float(comps["r_smooth"][0]), 0.0)
         lane = torch.stack([torch.full((50,), 3.0), torch.linspace(-5, 40, 50)], dim=-1)
@@ -319,6 +324,11 @@ class TestPreferencePairs(unittest.TestCase):
             self.assertEqual(summary["num_anchor_frames"], 12)
             fail_steps = sorted(x["step"] for x in data["samples"] if x["kind"] == "fail")
             self.assertEqual((fail_steps[0], fail_steps[-1]), (15, 38))
+
+
+class TestRewardDefaults(unittest.TestCase):
+    def test_smoothness_disabled_by_default(self):
+        self.assertEqual(prefs.DEFAULT_REWARD_WEIGHTS["w_smooth"], 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +444,181 @@ class TestDPO(unittest.TestCase):
         self.assertEqual(float(m["accuracy"]), 1.0)
         self.assertTrue(all(b > a for a, b in zip(margins, margins[1:])))
         self.assertLess(float(m["loss"]), float(m0["loss"]))
+
+
+class TestSFT(unittest.TestCase):
+    def test_matches_cross_entropy(self):
+        torch.manual_seed(8)
+        logits, rewards, ref = torch.randn(3, 40), torch.randn(3, 40), torch.randn(3, 40)
+        loss, m = rl_losses.hierarchical_sft_loss(logits, rewards, temperature=2.0)
+        ce = torch.nn.functional.cross_entropy(logits / 2.0, rewards.argmax(-1))
+        self.assertTrue(torch.allclose(loss, ce, atol=1e-6))
+        self.assertEqual(set(m), {"sft_ce", "kl", "expected_reward"})
+        self.assertEqual(float(m["kl"]), 0.0)
+        # KL term is added only when ref_logits is given and kl_beta > 0
+        loss_kl, m_kl = rl_losses.hierarchical_sft_loss(logits, rewards, ref, kl_beta=0.3)
+        kl = rl_losses.masked_kl(logits, ref).mean()
+        ce1 = torch.nn.functional.cross_entropy(logits, rewards.argmax(-1))
+        self.assertTrue(torch.allclose(loss_kl, ce1 + 0.3 * kl, atol=1e-6))
+        self.assertTrue(torch.allclose(m_kl["kl"], kl, atol=1e-6))
+        loss_nobeta, _ = rl_losses.hierarchical_sft_loss(logits, rewards, ref, kl_beta=0.0)
+        self.assertTrue(torch.allclose(loss_nobeta, ce1, atol=1e-6))
+
+    def test_optimization_decreases_ce_with_bounded_kl(self):
+        torch.manual_seed(9)
+        ref = torch.randn(4, 64)
+        rewards = torch.randn(4, 64)
+        logits = ref.clone().requires_grad_(True)
+        mask = torch.ones(4, 64, dtype=torch.bool)
+        mask[:, 50:] = False
+        opt = torch.optim.Adam([logits], lr=0.05)
+        ces, kls = [], []
+        for _ in range(30):
+            loss, m = rl_losses.hierarchical_sft_loss(logits, rewards, ref, kl_beta=0.1, ref_mask=mask)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            ces.append(float(m["sft_ce"]))
+            kls.append(float(m["kl"]))
+        self.assertTrue(all(b < a for a, b in zip(ces, ces[1:])), ces)
+        self.assertEqual(kls[0], 0.0)  # policy == reference at step 0
+        self.assertTrue(all(0.0 <= k < 5.0 for k in kls), kls)
+        self.assertTrue(bool(torch.isfinite(logits.grad).all()))
+        _, m_end = rl_losses.hierarchical_sft_loss(logits, rewards)
+        self.assertGreater(float(m_end["expected_reward"]), _expected_reward(ref, rewards))
+
+
+# ---------------------------------------------------------------------------
+# train_scorer_rl CLI (no MMCV needed: mmcv/mmdet are imported lazily)
+# ---------------------------------------------------------------------------
+class TestTrainScorerCLI(unittest.TestCase):
+    BASE = ["--config", "c.py", "--checkpoint", "x.pth", "--prefs", "p.pt", "--output-dir", "out"]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.train = _load_module("phase1_train_scorer_rl", "tools/rl/train_scorer_rl.py")
+
+    def test_defaults(self):
+        args = self.train.parse_args(self.BASE)
+        self.assertEqual(args.loss_type, "grpo")
+        self.assertTrue(args.risk_stratified)
+        self.assertEqual((args.k_stop, args.k_slow, args.k_left, args.k_right), (2, 3, 0, 0))
+
+    def test_sft_and_risk_flags(self):
+        args = self.train.parse_args(self.BASE + [
+            "--loss-type", "sft", "--no-risk-stratified",
+            "--k-stop", "4", "--k-slow", "5", "--k-left", "1", "--k-right", "2",
+        ])
+        self.assertEqual(args.loss_type, "sft")
+        self.assertFalse(args.risk_stratified)
+        self.assertEqual((args.k_stop, args.k_slow, args.k_left, args.k_right), (4, 5, 1, 2))
+        self.assertTrue(self.train.parse_args(self.BASE + ["--risk-stratified"]).risk_stratified)
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            self.train.parse_args(self.BASE + ["--loss-type", "ppo"])
+
+    def test_apply_risk_stratified_env(self):
+        env = self.train.apply_risk_stratified_env(
+            self.train.parse_args(self.BASE + ["--k-left", "1"]), {})
+        self.assertEqual(env, {"SPARSEDRIVE_RISK_STRATIFIED": "1", "SPARSEDRIVE_K_STOP": "2",
+                               "SPARSEDRIVE_K_SLOW": "3", "SPARSEDRIVE_K_LEFT": "1",
+                               "SPARSEDRIVE_K_RIGHT": "0"})
+        env = self.train.apply_risk_stratified_env(
+            self.train.parse_args(self.BASE + ["--no-risk-stratified"]), {"SPARSEDRIVE_RISK_STRATIFIED": "1"})
+        self.assertEqual(env, {"SPARSEDRIVE_RISK_STRATIFIED": "0"})
+
+
+# ---------------------------------------------------------------------------
+# Zero-leakage training route slicer
+# ---------------------------------------------------------------------------
+routes_xml = _load_module("phase1_make_train_routes", "scripts/make_train_routes_xml.py")
+
+
+def _route_xml(rid, town, points, scenarios=()):
+    wps = "".join('<position x="{}" y="{}" z="0.0"/>'.format(x, y) for x, y in points)
+    scens = "".join(
+        '<scenario name="{t}_{i}" type="{t}"><trigger_point x="{x}" y="{y}" z="0.0" yaw="0"/></scenario>'
+        .format(t=t, i=i, x=x, y=y) for i, (t, x, y) in enumerate(scenarios))
+    return ('<route id="{}" town="{}"><weathers><weather route_percentage="0"/></weathers>'
+            '<waypoints>{}</waypoints><scenarios>{}</scenarios></route>').format(rid, town, wps, scens)
+
+
+class TestMakeTrainRoutes(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.pts1 = [(50.0 * i, 0.0) for i in range(21)]          # Town01, 1 km along +x
+        self.pts2 = [(0.0, 60.0 * i) for i in range(11)]          # Town02, 600 m along +y
+        scen1 = [("EnterActorFlow", 100.0, 0.0), ("EnterActorFlow", 410.0, 0.0),
+                 ("EnterActorFlow", 720.0, 0.0), ("ParkingExit", 260.0, 0.0),
+                 ("YieldToEmergencyVehicle", 900.0, 0.0)]
+        scen2 = [("ParkingExit", 0.0, 300.0), ("Accident", 0.0, 500.0)]
+        self.train_xml = os.path.join(self.tmp.name, "train.xml")
+        with open(self.train_xml, "w") as f:
+            f.write("<routes>" + _route_xml("100", "Town01", self.pts1, scen1)
+                    + _route_xml("200", "Town02", self.pts2, scen2) + "</routes>")
+        # Leak 1: a test route starting 5 m from the window start of train_100_s1.
+        start, _ = routes_xml.select_window(self.pts1, (410.0, 0.0), 120.0, 260.0)
+        sx, sy = self.pts1[start]
+        # Not a leak: same x/y as train_200_s0's start, but in a different town.
+        start2, _ = routes_xml.select_window(self.pts2, (0.0, 300.0), 120.0, 260.0)
+        tx, ty = self.pts2[start2]
+        # Leak 2: a test route id equal to a generated id (start far away).
+        self.test_xml = os.path.join(self.tmp.name, "test.xml")
+        with open(self.test_xml, "w") as f:
+            f.write("<routes>" + _route_xml("1", "Town01", [(sx + 3.0, sy + 4.0), (sx + 200.0, sy)])
+                    + _route_xml("train_200_s1", "Town05", [(9999.0, 9999.0), (9999.0, 9000.0)])
+                    + _route_xml("2", "Town03", [(tx, ty), (500.0, 500.0)]) + "</routes>")
+        self.out = os.path.join(self.tmp.name, "out", "train_short.xml")
+
+    def _run(self, *extra):
+        with mock.patch("sys.stdout"):
+            summary = routes_xml.main(["--train-xml", self.train_xml, "--test-xml", self.test_xml,
+                                       "--output", self.out] + list(extra))
+        return summary, ET.parse(self.out).getroot().findall("route")
+
+    def test_window_brackets_trigger_within_bounds(self):
+        for trig in [(100.0, 0.0), (410.0, 0.0), (980.0, 0.0), (5.0, 0.0)]:
+            s, e = routes_xml.select_window(self.pts1, trig, 120.0, 260.0)
+            length = routes_xml.polyline_length(self.pts1[s:e + 1])
+            self.assertTrue(120.0 <= length <= 260.0, (trig, length))
+            self.assertTrue(self.pts1[s][0] <= trig[0] <= self.pts1[e][0], trig)
+        # fallback: bracketing pair longer than max_dist is kept as-is
+        self.assertEqual(routes_xml.select_window([(0.0, 0.0), (500.0, 0.0)], (250.0, 0.0), 120.0, 260.0), (0, 1))
+        self.assertIsNone(routes_xml.select_window([(0.0, 0.0), (50.0, 0.0)], (25.0, 0.0), 120.0, 260.0))
+
+    def test_slices_skip_leaks_and_verify(self):
+        summary, routes = self._run()
+        ids = [r.attrib["id"] for r in routes]
+        self.assertEqual(summary["num_routes"], 5)
+        self.assertEqual(summary["skipped_leak"], 2)
+        self.assertEqual(summary["test_overlap"], 0)
+        self.assertNotIn("train_100_s1", ids)     # start within 20 m of a test start
+        self.assertNotIn("train_200_s1", ids)     # id collides with a test id
+        self.assertEqual(len(ids), len(set(ids)))
+        for r in routes:
+            self.assertTrue(r.attrib["id"].startswith("train_"))
+            self.assertEqual(len(r.find("scenarios").findall("scenario")), 1)
+            self.assertIsNotNone(r.find("weathers"))
+            self.assertGreaterEqual(len(r.find("waypoints").findall("position")), 2)
+        # the Town03 test start coincides in x/y but is a different town -> no leak
+        self.assertIn("train_200_s0", ids)
+
+        test_ids, test_starts = routes_xml.load_test_index(self.test_xml)
+        leaking = [r for r in routes if r.attrib["town"] == "Town01"][:1]
+        first = leaking[0].find("waypoints").find("position")
+        first.set("x", str(test_starts["Town01"][0][0] + 1.0))
+        first.set("y", str(test_starts["Town01"][0][1]))
+        with self.assertRaises(AssertionError):
+            routes_xml.verify_zero_leakage(leaking, test_ids, test_starts)
+
+    def test_round_robin_balance(self):
+        # Leak-free pools: EnterActorFlow x2, ParkingExit x2, YieldToEmergencyVehicle x1
+        # (Accident was removed by the id leak). Priority types lead each cycle.
+        summary, routes = self._run("--max-routes", "4")
+        types = [r.find("scenarios").find("scenario").attrib["type"] for r in routes]
+        self.assertEqual(types, ["EnterActorFlow", "YieldToEmergencyVehicle", "ParkingExit", "EnterActorFlow"])
+        self.assertEqual(summary["scenario_types"],
+                         {"EnterActorFlow": 2, "YieldToEmergencyVehicle": 1, "ParkingExit": 1})
 
 
 class TestCandidateIdentity(unittest.TestCase):
