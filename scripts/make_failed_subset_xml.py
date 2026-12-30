@@ -31,8 +31,11 @@ def is_failed(record):
 
 
 def route_id_to_xml_id(route_id):
-    """``"RouteScenario_1711"`` -> ``"1711"``; plain ids pass through."""
-    return str(route_id).rsplit("_", 1)[-1]
+    """``"RouteScenario_1711_rep0"`` or ``"RouteScenario_1711"`` -> ``"1711"``."""
+    parts = str(route_id).split("_")
+    if len(parts) >= 2 and parts[0] == "RouteScenario":
+        return parts[1]
+    return parts[-1]
 
 
 def failed_route_ids(merged):
