@@ -45,6 +45,14 @@ lefthand_ego_to_lidar = np.array([[ 0, 1, 0, 0],
 left2right = np.eye(4)
 left2right[1,1] = -1
 
+# [PHASE1_RL] privileged GT logging / RL input cache (both default off)
+PRIVILEGED_GT_RADIUS = 50.0
+EMERGENCY_KEYWORDS = ("ambulance", "firetruck", "police", "charger_police")
+
+
+def _env_on(name):
+    return os.environ.get(name, "0") == "1"
+
 
 def get_entry_point():
     return 'SparseDriveAgent'
@@ -130,6 +138,11 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
         # [FAILURE_ANALYSIS_LOGGER]
         (self.save_path / 'front_imgs').mkdir(exist_ok=True)
         self.trace_frames = []
+        # [PHASE1_RL]
+        self.log_privileged_gt = _env_on("SPARSEDRIVE_LOG_PRIVILEGED_GT")
+        self.log_rl_cache = _env_on("SPARSEDRIVE_LOG_RL_CACHE")
+        if self.log_rl_cache:
+            (self.save_path / "rl_cache").mkdir(exist_ok=True)
 
         plot_choices = dict(
             bev_pred = False,
@@ -498,6 +511,11 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
             if key != 'img_metas':
                 if torch.is_tensor(data):
                     data = data.to(self.device)
+        if self.log_rl_cache:
+            try:
+                self._save_rl_cache(tick_data, command, local_command_xy)
+            except Exception as _e:
+                print(f"[RLCache Warning] step={self.step}: {_e}")
         if os.environ.get("SPARSEDRIVE_SOFT_SAFETY", "0") == "1":
             prev_local = self._get_prev_traj_local(tick_data["lidar2global"])
             if prev_local is not None:
@@ -647,6 +665,12 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
             "det": det_info,
             "map": map_info,
         }
+        if self.log_privileged_gt:
+            try:
+                frame_rec["privileged_gt"] = self._collect_privileged_gt()
+            except Exception as _e:
+                print(f"[PrivilegedGT Warning] step={self.step}: {_e}")
+                frame_rec["privileged_gt"] = None
         self.trace_frames.append(frame_rec)
 
         # Save lightweight CAM_FRONT JPEG every 5 steps (2 FPS) for visual failure inspection
@@ -657,6 +681,123 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
                 front_img,
                 [int(cv2.IMWRITE_JPEG_QUALITY), 80],
             )
+
+    @staticmethod
+    def _actor_state(actor):
+        """Pose / velocity / half-extents in global CARLA coordinates
+        (left-handed, yaw in radians)."""
+        tf = actor.get_transform()
+        vel = actor.get_velocity()
+        ext = actor.bounding_box.extent
+        return {
+            "x": float(tf.location.x),
+            "y": float(tf.location.y),
+            "z": float(tf.location.z),
+            "yaw": float(math.radians(tf.rotation.yaw)),
+            "vx": float(vel.x),
+            "vy": float(vel.y),
+            "extent_x": float(ext.x),
+            "extent_y": float(ext.y),
+        }
+
+    def _collect_privileged_gt(self):
+        """[PHASE1_RL] Privileged simulator state for hindsight reward labelling.
+
+        All positions/velocities are in global CARLA coordinates (left-handed;
+        ``lidar2global`` in the trace uses y-flipped coordinates, see
+        ``tools/rl/build_hindsight_preferences.py``)."""
+        world = CarlaDataProvider.get_world()
+        hero = CarlaDataProvider.get_hero_actor()
+        if world is None or hero is None:
+            return None
+        hero_loc = hero.get_location()
+
+        actors = []
+        for pattern in ("vehicle.*", "walker.*"):
+            for actor in world.get_actors().filter(pattern):
+                if actor.id == hero.id:
+                    continue
+                if actor.get_location().distance(hero_loc) > PRIVILEGED_GT_RADIUS:
+                    continue
+                type_id = actor.type_id.lower()
+                if any(k in type_id for k in EMERGENCY_KEYWORDS):
+                    category = "emergency"
+                elif "vehicle." in type_id:
+                    category = "vehicle"
+                else:
+                    category = "walker"
+                rec = {"id": int(actor.id), "category": category}
+                rec.update(self._actor_state(actor))
+                actors.append(rec)
+
+        tl = hero.get_traffic_light()
+        if tl is not None:
+            tl_loc = tl.get_location()
+            traffic_light = {
+                "is_at_tl": bool(hero.is_at_traffic_light()),
+                "state": str(tl.get_state()),
+                "tl_xy": [float(tl_loc.x), float(tl_loc.y)],
+            }
+        else:
+            traffic_light = {
+                "is_at_tl": bool(hero.is_at_traffic_light()),
+                "state": "None",
+                "tl_xy": None,
+            }
+
+        # world.get_map() re-serialises the OpenDRIVE map on every call; use the
+        # CarlaDataProvider cache (fetched once per route).
+        carla_map = CarlaDataProvider.get_map(world)
+        waypoint = None
+        wp = carla_map.get_waypoint(hero_loc, project_to_road=True) if carla_map is not None else None
+        if wp is not None:
+            waypoint = {
+                "lane_x": float(wp.transform.location.x),
+                "lane_y": float(wp.transform.location.y),
+                "lane_yaw": float(math.radians(wp.transform.rotation.yaw)),
+                "lane_width": float(wp.lane_width),
+                "is_junction": bool(wp.is_junction),
+            }
+
+        return {
+            "ego_gt": self._actor_state(hero),
+            "actors": actors,
+            "traffic_light": traffic_light,
+            "waypoint": waypoint,
+        }
+
+    def _save_rl_cache(self, tick_data, command, local_command_xy):
+        """[PHASE1_RL] Minimal per-step CPU inputs to re-run ``self.model``
+        offline (see ``tools/rl/train_scorer_rl.py``). Uses the pre-pipeline
+        copy ``self.data`` so ``lidar2img`` / ``cam_intrinsic`` are
+        un-augmented (the pipeline re-applies the deterministic crop)."""
+        encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 90]
+        imgs_jpeg = {}
+        for cam in CAMERAS:
+            ok, buf = cv2.imencode('.jpg', tick_data['imgs'][cam], encode_param)
+            if not ok:
+                raise RuntimeError(f"JPEG encoding failed for {cam}")
+            imgs_jpeg[cam] = buf.tobytes()
+        data = self.data
+        metas = {
+            "cams": list(CAMERAS),
+            "timestamp": float(data["timestamp"]),
+            "lidar2img": np.stack([np.asarray(m, dtype=np.float32) for m in data["lidar2img"]]),
+            "lidar2cam": np.stack([np.asarray(m, dtype=np.float32) for m in data["lidar2cam"]]),
+            "cam_intrinsic": np.stack([np.asarray(m, dtype=np.float32) for m in data["cam_intrinsic"]]),
+            "lidar2global": np.asarray(tick_data["lidar2global"], dtype=np.float32),
+            "ego2global": np.asarray(tick_data["ego2global"], dtype=np.float32),
+            "command": int(command),
+            "local_command_xy": np.asarray(local_command_xy, dtype=np.float32),
+            "tp_far": np.asarray(data["tp_far"], dtype=np.float32),
+            "ego_status": np.asarray(data["ego_status"], dtype=np.float32),
+            "can_bus": np.asarray(data["can_bus"], dtype=np.float32),
+            "aug_config": copy.deepcopy(data["aug_config"]),
+        }
+        dst = self.save_path / "rl_cache" / f"step_{self.step:04d}.pt"
+        tmp = dst.with_suffix(".pt.tmp")
+        torch.save({"step": int(self.step), "imgs_jpeg": imgs_jpeg, "metas": metas}, str(tmp))
+        os.replace(str(tmp), str(dst))
 
     def _flush_trace(self):
         if not getattr(self, "trace_frames", None):

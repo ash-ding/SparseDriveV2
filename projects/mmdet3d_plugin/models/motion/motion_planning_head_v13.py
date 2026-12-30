@@ -32,6 +32,7 @@ from ..blocks import linear_relu_ln
 from ..instance_bank import topk, topk_with_indice
 from .motion_blocks import RouteEncoder, FlattenRouteEncoder
 from .rescore_utils import interp_anchor_to_traj, interp_feature, interp_feature_lowmem
+from .safety_utils import ZeroInitCrossAttnAdapter, coarsest_level_tokens, env_flag
 
 @HEADS.register_module()
 class MotionPlanningHeadV13(BaseModule):
@@ -92,6 +93,7 @@ class MotionPlanningHeadV13(BaseModule):
         lat_topk=None,
         lon_topk=None,
         decoder_weight=[1,]*6,
+        use_lon_visual=False,
     ):
         super(MotionPlanningHeadV13, self).__init__()
         self.fut_ts = fut_ts
@@ -224,7 +226,15 @@ class MotionPlanningHeadV13(BaseModule):
 
         self.num_det = num_det
         self.num_map = num_map
-   
+
+        # [PHASE1_LON_VISUAL] Module 1B: zero-init visual & condition cross-attn
+        # for the velocity branch. Not instantiated unless enabled, so the
+        # state_dict / forward are unchanged by default.
+        self.use_lon_visual = bool(use_lon_visual) or env_flag("SPARSEDRIVE_LON_VISUAL")
+        if self.use_lon_visual:
+            self.lon_img_adapter = ZeroInitCrossAttnAdapter(embed_dims=embed_dims, num_heads=8)
+            self.lon_cond_adapter = ZeroInitCrossAttnAdapter(embed_dims=embed_dims, num_heads=8)
+
     def init_weights(self):
         for i, op in enumerate(self.operation_order):
             if self.layers[i] is None:
@@ -369,6 +379,9 @@ class MotionPlanningHeadV13(BaseModule):
         # =========== encode condition ===========
         cond_embedding = self.cond_encoder(metas)
 
+        # [PHASE1_LON_VISUAL] coarsest FPN level as [B, num_cams*H*W, C] tokens
+        lon_img_kv = coarsest_level_tokens(feature_maps) if self.use_lon_visual else None
+
         # =================== forward the layers ====================
         motion_classification = []
         motion_prediction = []
@@ -446,6 +459,14 @@ class MotionPlanningHeadV13(BaseModule):
                     key=cond_embedding,
                 )
             elif op == "lon_agent_gnn":
+                if self.use_lon_visual:
+                    # Shared across decoder stages: [B, 256, C] then [B, 64, C].
+                    lon_mode_query = self.lon_img_adapter(
+                        lon_mode_query, lon_img_kv.to(lon_mode_query.dtype)
+                    )
+                    lon_mode_query = self.lon_cond_adapter(
+                        lon_mode_query, cond_embedding.to(lon_mode_query.dtype)
+                    )
                 lon_mode_query = self.layers[i](
                     lon_mode_query,
                     instance_feature_selected,

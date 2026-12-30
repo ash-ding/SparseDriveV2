@@ -11,17 +11,24 @@ unit-tested without MMCV / MMDet / CARLA (see ``tests/test_phase0_modules.py``).
   penalty (plus least-harm brake tie-break and temporal smoothness) that
   replaces hard zeroing of colliding candidates in ``decode_v2``.
   Enabled in ``V13LatLonTrajDecoder`` with ``SPARSEDRIVE_SOFT_SAFETY=1``.
+* Module 1B -- ``ZeroInitCrossAttnAdapter`` + ``coarsest_level_tokens``:
+  zero-initialised residual cross-attention that lets the velocity (``lon``)
+  queries attend to image tokens and the condition embedding. Enabled in
+  ``MotionPlanningHeadV13`` with ``SPARSEDRIVE_LON_VISUAL=1``.
 """
 import os
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple, Union
 
 import torch
+import torch.nn as nn
 
 __all__ = [
     "env_flag",
     "env_float",
     "risk_stratified_topk",
     "compute_soft_safety_scores",
+    "ZeroInitCrossAttnAdapter",
+    "coarsest_level_tokens",
 ]
 
 # 3s displacement thresholds (meters) for velocity buckets.
@@ -179,3 +186,82 @@ def compute_soft_safety_scores(
         soft_score = soft_score - lambda_temp * temp_dist
 
     return soft_score, col_risk
+
+
+class ZeroInitCrossAttnAdapter(nn.Module):
+    """Pre-norm residual cross-attention whose output projection starts at 0.
+
+    ``forward(query, kv) = query + out_proj(MHA(norm_q(query), norm_kv(kv)))``
+
+    Because ``out_proj`` is zero-initialised the adapter is an exact identity
+    at step 0, so inserting it into a pretrained head does not change any
+    output. ``out_proj`` receives non-zero gradients immediately; ``attn`` and
+    the norms receive gradients only once ``out_proj.weight`` is non-zero
+    (i.e. after the first optimizer step), since their gradient is routed
+    through ``out_proj.weight``.
+    """
+
+    def __init__(self, embed_dims: int = 256, num_heads: int = 8, dropout: float = 0.0):
+        super().__init__()
+        self.norm_q = nn.LayerNorm(embed_dims)
+        self.norm_kv = nn.LayerNorm(embed_dims)
+        self.attn = nn.MultiheadAttention(
+            embed_dims, num_heads, dropout=dropout, batch_first=True
+        )
+        self.out_proj = nn.Linear(embed_dims, embed_dims)
+        self.reset_out_proj()
+
+    def reset_out_proj(self) -> None:
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def init_weight(self) -> None:
+        # Called by ``MotionPlanningHeadV13.init_weights`` (before any
+        # checkpoint is loaded); keep the identity-at-init guarantee.
+        self.reset_out_proj()
+
+    def forward(self, query: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+        """``query``: ``[B, Nq, C]``, ``kv``: ``[B, Nk, C]`` -> ``[B, Nq, C]``."""
+        kv_n = self.norm_kv(kv)
+        attn_out = self.attn(self.norm_q(query), kv_n, kv_n, need_weights=False)[0]
+        return query + self.out_proj(attn_out)
+
+
+def coarsest_level_tokens(
+    feature_maps: Union[Sequence[torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    """Return coarsest-FPN-level image tokens as ``[B, num_cams * H * W, C]``.
+
+    Accepts either
+      * a list of per-level maps ``[B, num_cams, C, H, W]`` (coarsest last), or
+      * the ``deformable_format`` triple used by SparseDrive when
+        ``use_deformable_func=True``: ``(feat_flatten [B, num_cams, sum(HW), C],
+        spatial_shapes [L, 2], level_start_index [L])``. Here
+        ``feature_maps[-1]`` is the level-start index, *not* a feature map,
+        so the last level is sliced out using ``spatial_shapes``.
+    """
+    if torch.is_tensor(feature_maps):
+        feature_maps = [feature_maps]
+    feature_maps = list(feature_maps)
+    first = feature_maps[0]
+    if (
+        len(feature_maps) == 3
+        and first.dim() == 4
+        and feature_maps[1].dim() == 2
+        and feature_maps[1].shape[-1] == 2
+        and feature_maps[2].dim() == 1
+    ):
+        feat_flatten, spatial_shapes, level_start_index = feature_maps
+        h, w = (int(v) for v in spatial_shapes[-1].tolist())
+        start = int(level_start_index[-1].item())
+        tokens = feat_flatten[:, :, start:start + h * w, :]  # [B, N, HW, C]
+        return tokens.flatten(1, 2)
+    coarsest = feature_maps[-1]
+    if coarsest.dim() != 5:
+        raise ValueError(
+            "expected [B, num_cams, C, H, W] feature maps or a deformable_format "
+            f"triple, got last tensor of shape {tuple(coarsest.shape)}"
+        )
+    bs, num_cams, ch = coarsest.shape[:3]
+    # [B, N, C, H, W] -> [B, N, H, W, C] -> [B, N*H*W, C]
+    return coarsest.permute(0, 1, 3, 4, 2).reshape(bs, -1, ch)
