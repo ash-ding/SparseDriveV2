@@ -121,7 +121,8 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
                     plg_lib = importlib.import_module(_module_path)
   
         model = build_detector(cfg.model, train_cfg=cfg.get('train_cfg'), test_cfg=cfg.get('test_cfg'))
-        checkpoint = load_checkpoint(model, self.ckpt_path, map_location='cpu', strict=True)
+        strict_load = not _env_on("SPARSEDRIVE_LON_VISUAL")
+        checkpoint = load_checkpoint(model, self.ckpt_path, map_location='cpu', strict=strict_load)
         self.model = MMDataParallel(model, device_ids=[self.gpu_rank])
         self.device = next(self.model.module.parameters()).device
         self.model.eval()
@@ -819,7 +820,8 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
             self._flush_trace()
         except Exception as _e:
             print(f"[TraceLogger Warning] destroy flush: {_e}")
-        del self.model
+        if hasattr(self, "model"):
+            del self.model
         torch.cuda.empty_cache()
         self.visualizer.image2video()
 
