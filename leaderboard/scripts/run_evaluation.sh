@@ -3,7 +3,7 @@ mkdir -p close_loop_log/log
 mkdir -p close_loop_log/routes
 mkdir -p close_loop_log/result
 
-export CARLA_ROOT=/home/swc/Disk/Code/third_party/Bench2DriveZoo/carla
+export CARLA_ROOT="${CARLA_ROOT:-$HOME/carla}"
 export CARLA_SERVER=${CARLA_ROOT}/CarlaUE4.sh
 export PYTHONPATH=$PYTHONPATH:${CARLA_ROOT}/PythonAPI
 export PYTHONPATH=$PYTHONPATH:${CARLA_ROOT}/PythonAPI/carla

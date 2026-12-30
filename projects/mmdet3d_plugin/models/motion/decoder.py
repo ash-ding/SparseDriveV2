@@ -988,7 +988,7 @@ class LatLonTrajDecoder(object):
         if self.lat_key == "lat" and self.lon_key == "lon":
             output = self.decode_v1(det_output, motion_output, planning_results, output)
         if self.lat_key == "traj" and self.lon_key == "traj":
-            output = self.decode_v2(det_output, motion_output, planning_results, output)
+            output = self.decode_v2(det_output, motion_output, planning_results, output, all_planning_results=planning_output["planning_results"])
         if self.lat_key == "lat" and self.lon_key == "traj":
             output = self.decode_v3(det_output, motion_output, planning_results, output)
         if self.lat_key == "traj_f" and self.lon_key == "traj_f":
@@ -1267,7 +1267,7 @@ class V13LatLonTrajDecoder(object):
         if self.lat_key == "lat" and self.lon_key == "lon":
             output = self.decode_v1(det_output, motion_output, planning_results, output)
         if self.lat_key == "traj" and self.lon_key == "traj":
-            output = self.decode_v2(det_output, motion_output, planning_results, output)
+            output = self.decode_v2(det_output, motion_output, planning_results, output, all_planning_results=planning_output["planning_results"])
         if self.lat_key == "lat" and self.lon_key == "traj":
             output = self.decode_v3(det_output, motion_output, planning_results, output)
         if self.lat_key == "traj_f" and self.lon_key == "traj_f":
@@ -1318,24 +1318,29 @@ class V13LatLonTrajDecoder(object):
         return output
 
 
-    def decode_v2(self, det_output, motion_output, planning_results, output):
+    def decode_v2(self, det_output, motion_output, planning_results, output, all_planning_results=None):
+        # [FAILURE_ANALYSIS_INSTRUMENTATION]
         lat_reg = planning_results["lat_anchor_filter"]
         lon_reg = planning_results["lon_anchor_filter"]
 
-        traj_cls = planning_results["traj_cls"].sigmoid()
+        traj_cls_raw = planning_results["traj_cls"].sigmoid()
+        traj_cls = traj_cls_raw.clone()
         traj_reg = planning_results["traj_reg"]
-        traj_mode_idx = traj_cls.argmax(dim=-1)
+        traj_mode_idx_raw = traj_cls_raw.argmax(dim=-1)
+        traj_mode_idx = traj_mode_idx_raw.clone()
         bs = traj_reg.shape[0]
         num_lat_mode = lat_reg.shape[1]
         num_lon_mode = lon_reg.shape[1]
-        if self.col_rescore:
-            col_mask = planning_results["collision_cls"].sigmoid() > self.col_thresh
+        learned_col_prob = planning_results["collision_cls"].sigmoid() if "collision_cls" in planning_results else None
+        if self.col_rescore and learned_col_prob is not None:
+            col_mask_learned = learned_col_prob > self.col_thresh
             traj_cls = torch.where(
-                col_mask,
+                col_mask_learned,
                 0,
                 traj_cls,
             )
             traj_mode_idx = traj_cls.argmax(dim=-1)
+        rescore_col_masks = [None] * bs
         if self.rescore:
             traj_anchor = planning_results["traj_reg"][0].unflatten(0, (num_lat_mode, num_lon_mode))
             traj_anchor_mask = planning_results["traj_reg_mask"][0].unflatten(0, (num_lat_mode, num_lon_mode))
@@ -1343,6 +1348,7 @@ class V13LatLonTrajDecoder(object):
             col_mask = get_col_mask(traj_anchor, traj_anchor_mask, det_output, motion_output, self.rescore_thresh)
             for b in range(bs):
                 mask = col_mask[b][..., :self.rescore_step].any(dim=-1).any(dim=-1).flatten()
+                rescore_col_masks[b] = mask.detach().cpu().bool()
                 traj_cls[b] = torch.where(
                     mask,
                     0,
@@ -1357,6 +1363,40 @@ class V13LatLonTrajDecoder(object):
             output[b]["lon_reg"] = lon_reg[b].cpu()
             output[b]["lon_reg_final"] = lon_reg[b, col].cpu()
             output[b]["traj_final"] = traj_reg[b, traj_mode_idx[b]].cpu()
+
+            stages_info = []
+            if all_planning_results is not None:
+                for s_idx, pr in enumerate(all_planning_results):
+                    s_dict = {}
+                    if "lat_cls" in pr and pr["lat_cls"] is not None:
+                        s_dict["lat_cls"] = pr["lat_cls"][b].sigmoid().squeeze(-1).detach().cpu().half()
+                    if "lon_cls" in pr and pr["lon_cls"] is not None:
+                        s_dict["lon_cls"] = pr["lon_cls"][b].sigmoid().squeeze(-1).detach().cpu().half()
+                    # Skip stage 0 static 1024x15x2/256x30 anchors (saved once globally); save all filtered subsets
+                    if s_idx > 0:
+                        if "lat_anchor" in pr and pr["lat_anchor"] is not None:
+                            s_dict["lat_anchor"] = pr["lat_anchor"][b].detach().cpu().half()
+                        if "lon_anchor" in pr and pr["lon_anchor"] is not None:
+                            s_dict["lon_anchor"] = pr["lon_anchor"][b].detach().cpu().half()
+                    stages_info.append(s_dict)
+
+            raw_row, raw_col = divmod(traj_mode_idx_raw[b].item(), num_lon_mode)
+            output[b]["debug_intermediates"] = {
+                "stages": stages_info,
+                "lat_anchor_filter": lat_reg[b].detach().cpu().half(),
+                "lon_anchor_filter": lon_reg[b].detach().cpu().half(),
+                "fine_traj_reg": traj_reg[b].detach().cpu().half(),
+                "fine_traj_cls_raw": traj_cls_raw[b].detach().cpu().half(),
+                "fine_traj_cls_after_rescore": traj_cls[b].detach().cpu().half(),
+                "fine_collision_cls": learned_col_prob[b].detach().cpu().half() if learned_col_prob is not None else None,
+                "fine_rescore_col_mask": rescore_col_masks[b],
+                "selected_idx_raw": int(traj_mode_idx_raw[b].item()),
+                "selected_row_raw": int(raw_row),
+                "selected_col_raw": int(raw_col),
+                "selected_idx_final": int(traj_mode_idx[b].item()),
+                "selected_row_final": int(row),
+                "selected_col_final": int(col),
+            }
         
         return output
 

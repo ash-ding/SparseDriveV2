@@ -124,6 +124,9 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
         self.save_path = pathlib.Path(f'close_loop_log/save/{self.save_name}')
         self.save_path.mkdir(parents=True, exist_ok=True)
         (self.save_path / 'meta').mkdir(exist_ok=True)
+        # [FAILURE_ANALYSIS_LOGGER]
+        (self.save_path / 'front_imgs').mkdir(exist_ok=True)
+        self.trace_frames = []
 
         plot_choices = dict(
             bev_pred = False,
@@ -526,6 +529,14 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
         metric_info = self.get_metric_info()
         self.metric_info[self.step] = metric_info
 
+        # [FAILURE_ANALYSIS_LOGGER] Record full per-step intermediates
+        try:
+            self._record_trace_frame(tick_data, metric_info)
+            if self.step > 0 and self.step % 100 == 0:
+                self._flush_trace()
+        except Exception as _e:
+            print(f"[TraceLogger Warning] step={self.step}: {_e}")
+
         if self.step % self.save_interval == 0:
             self.save(tick_data)
 
@@ -545,7 +556,95 @@ class SparseDriveAgent(autonomous_agent.AutonomousAgent):
         json.dump(self.metric_info, outfile, indent=4)
         outfile.close()
 
+    def _record_trace_frame(self, tick_data, metric_info):
+        res = self.result
+        dbg = res.get("debug_intermediates", {})
+        # Extract perception/motion/map filtered by score > 0.1
+        det_info = {}
+        if "scores_3d" in res and res["scores_3d"] is not None:
+            sc = res["scores_3d"].detach().cpu() if torch.is_tensor(res["scores_3d"]) else torch.as_tensor(res["scores_3d"])
+            keep = sc > 0.1
+            det_info["scores_3d"] = sc[keep].half()
+            if "boxes_3d" in res and res["boxes_3d"] is not None:
+                bx = res["boxes_3d"].tensor if hasattr(res["boxes_3d"], "tensor") else res["boxes_3d"]
+                bx = bx.detach().cpu() if torch.is_tensor(bx) else torch.as_tensor(bx)
+                det_info["boxes_3d"] = bx[keep].half()
+            if "labels_3d" in res and res["labels_3d"] is not None:
+                lb = res["labels_3d"].detach().cpu() if torch.is_tensor(res["labels_3d"]) else torch.as_tensor(res["labels_3d"])
+                det_info["labels_3d"] = lb[keep].to(torch.int16)
+            if "trajs_3d" in res and res["trajs_3d"] is not None:
+                tr = res["trajs_3d"].detach().cpu() if torch.is_tensor(res["trajs_3d"]) else torch.as_tensor(res["trajs_3d"])
+                det_info["trajs_3d"] = tr[keep].half()
+        map_info = {}
+        map_pts_key = "vectors" if "vectors" in res else ("pts_3d" if "pts_3d" in res else None)
+        if "scores" in res and map_pts_key is not None:
+            msc = res["scores"].detach().cpu() if torch.is_tensor(res["scores"]) else torch.as_tensor(res["scores"])
+            mkeep = msc > 0.1
+            map_info["scores"] = msc[mkeep].half()
+            mpts = res[map_pts_key].detach().cpu() if torch.is_tensor(res[map_pts_key]) else torch.as_tensor(res[map_pts_key])
+            map_info["vectors"] = mpts[mkeep].half()
+            if "labels" in res and res["labels"] is not None:
+                mlb = res["labels"].detach().cpu() if torch.is_tensor(res["labels"]) else torch.as_tensor(res["labels"])
+                map_info["labels"] = mlb[mkeep].to(torch.int16)
+
+        traj_final = res.get("traj_final", None)
+        if torch.is_tensor(traj_final):
+            traj_final = traj_final.detach().cpu().float()
+
+        frame_rec = {
+            "step": int(self.step),
+            "timestamp": float(self.step / frame_rate),
+            "ego": {
+                "pos": np.asarray(tick_data["pos"], dtype=np.float32),
+                "speed": float(tick_data["speed"]),
+                "compass": float(tick_data["compass"]) if not np.isnan(tick_data["compass"]) else 0.0,
+                "acceleration": np.asarray(tick_data["acceleration"], dtype=np.float32),
+                "angular_velocity": np.asarray(tick_data["angular_velocity"], dtype=np.float32),
+                "ego2global": np.asarray(tick_data["ego2global"], dtype=np.float32),
+                "lidar2global": np.asarray(tick_data["lidar2global"], dtype=np.float32),
+                "command_near": int(tick_data["command_near"]),
+                "command_near_xy": np.asarray(tick_data["command_near_xy"], dtype=np.float32),
+                "command_far": int(tick_data["command_far"]),
+                "command_far_xy": np.asarray(tick_data["command_far_xy"], dtype=np.float32),
+            },
+            "pid_metadata": copy.deepcopy(self.pid_metadata),
+            "metric_info": metric_info,
+            "traj_final": traj_final,
+            "planning_intermediates": dbg,
+            "det": det_info,
+            "map": map_info,
+        }
+        self.trace_frames.append(frame_rec)
+
+        # Save lightweight CAM_FRONT JPEG every 5 steps (2 FPS) for visual failure inspection
+        if self.step % 5 == 0 and "CAM_FRONT" in tick_data["imgs"]:
+            front_img = tick_data["imgs"]["CAM_FRONT"]
+            cv2.imwrite(
+                str(self.save_path / "front_imgs" / f"{self.step:04d}.jpg"),
+                front_img,
+                [int(cv2.IMWRITE_JPEG_QUALITY), 80],
+            )
+
+    def _flush_trace(self):
+        if not getattr(self, "trace_frames", None):
+            return
+        tmp_path = self.save_path / "full_trace.pt.tmp"
+        dst_path = self.save_path / "full_trace.pt"
+        torch.save({
+            "save_name": self.save_name,
+            "config_path": self.config_path,
+            "num_frames": len(self.trace_frames),
+            "frames": self.trace_frames,
+        }, str(tmp_path))
+        os.replace(str(tmp_path), str(dst_path))
+        with open(self.save_path / "metric_info.json", "w") as outfile:
+            json.dump(self.metric_info, outfile, indent=4)
+
     def destroy(self):
+        try:
+            self._flush_trace()
+        except Exception as _e:
+            print(f"[TraceLogger Warning] destroy flush: {_e}")
         del self.model
         torch.cuda.empty_cache()
         self.visualizer.image2video()
