@@ -118,7 +118,7 @@ def select_window(points, trigger, min_dist, max_dist):
         if not grew:
             break
         prepend = not prepend
-    if length < min_dist:
+    if length < min_dist or length > max_dist:
         return None
     return start, end
 
@@ -235,12 +235,15 @@ def verify_zero_leakage(routes, test_ids, test_starts, radius=LEAK_RADIUS):
     return 0
 
 
-def make_train_routes(train_xml, test_xml, output, max_routes=150, min_dist=120.0,
-                      max_dist=260.0, seed=42, verbose=True):
+def make_train_routes(train_xml, test_xml, output, max_routes=150, min_dist=80.0,
+                      max_dist=300.0, seed=42, verbose=True, id_offset=None):
     test_ids, test_starts = load_test_index(test_xml)
     cands, skipped_leak, skipped_geom = build_candidates(train_xml, min_dist, max_dist, test_ids, test_starts)
     selected = balance_round_robin(cands, max_routes, seed)
     routes = [r for _, r in selected]
+    if id_offset is not None:
+        for idx, r in enumerate(routes, start=1):
+            r.attrib["id"] = str(id_offset + idx)
     overlap = verify_zero_leakage(routes, test_ids, test_starts)
 
     new_root = ET.Element("routes")
@@ -282,16 +285,17 @@ def parse_args(argv=None):
     parser.add_argument("--test-xml", default="leaderboard/data/bench2drive220.xml")
     parser.add_argument("--output", default="leaderboard/data/bench2drive_train_short150.xml")
     parser.add_argument("--max-routes", type=int, default=150)
-    parser.add_argument("--min-dist", type=float, default=120.0)
-    parser.add_argument("--max-dist", type=float, default=260.0)
+    parser.add_argument("--min-dist", type=float, default=80.0)
+    parser.add_argument("--max-dist", type=float, default=300.0)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--id-offset", type=int, default=None, help="If set (e.g. 90000), assign numeric IDs id_offset+1..")
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
     return make_train_routes(args.train_xml, args.test_xml, args.output, args.max_routes,
-                             args.min_dist, args.max_dist, args.seed)
+                             args.min_dist, args.max_dist, args.seed, id_offset=args.id_offset)
 
 
 if __name__ == "__main__":
