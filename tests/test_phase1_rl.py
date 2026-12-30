@@ -582,8 +582,8 @@ class TestMakeTrainRoutes(unittest.TestCase):
             length = routes_xml.polyline_length(self.pts1[s:e + 1])
             self.assertTrue(120.0 <= length <= 260.0, (trig, length))
             self.assertTrue(self.pts1[s][0] <= trig[0] <= self.pts1[e][0], trig)
-        # fallback: bracketing pair longer than max_dist is kept as-is
-        self.assertEqual(routes_xml.select_window([(0.0, 0.0), (500.0, 0.0)], (250.0, 0.0), 120.0, 260.0), (0, 1))
+        # strict max_dist: bracketing pair longer than max_dist is rejected
+        self.assertIsNone(routes_xml.select_window([(0.0, 0.0), (500.0, 0.0)], (250.0, 0.0), 120.0, 260.0))
         self.assertIsNone(routes_xml.select_window([(0.0, 0.0), (50.0, 0.0)], (25.0, 0.0), 120.0, 260.0))
 
     def test_slices_skip_leaks_and_verify(self):
