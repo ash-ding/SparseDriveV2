@@ -12,6 +12,9 @@
 #
 # Options (env vars):
 #   JOBS=16                 parallel tar processes
+#   RGB_ONLY=0              1 = extract only the 6 surround-view RGB camera
+#                           folders (~71 GB instead of ~500 GB full unpack),
+#                           which is all B2D3DDataset needs with prebuilt pkls
 #   TRUST_EXISTING_DIRS=0   1 = treat a non-empty $DST_DIR/v1/<name> without a
 #                           .done marker as already extracted (e.g. data that
 #                           was unpacked by hand); marker is backfilled
@@ -22,6 +25,7 @@ set -euo pipefail
 SRC_DIR=${SRC_DIR:?set SRC_DIR to the directory holding the *.tar.gz archives}
 DST_DIR=${DST_DIR:?set DST_DIR to the extraction target (v1/ is created inside)}
 JOBS=${JOBS:-16}
+RGB_ONLY=${RGB_ONLY:-0}
 TRUST_EXISTING_DIRS=${TRUST_EXISTING_DIRS:-0}
 LINK_INTO_REPO=${LINK_INTO_REPO:-1}
 
@@ -59,7 +63,21 @@ extract_one() {
         touch "$marker"
         return 0
     fi
-    if tar -xzf "$archive" -C "$V1_DIR"; then
+    if [[ "$RGB_ONLY" == "1" ]]; then
+        if tar --wildcards -xzf "$archive" -C "$V1_DIR" \
+            '*/camera/rgb_front/*' \
+            '*/camera/rgb_front_left/*' \
+            '*/camera/rgb_front_right/*' \
+            '*/camera/rgb_back/*' \
+            '*/camera/rgb_back_left/*' \
+            '*/camera/rgb_back_right/*'; then
+            touch "$marker"
+            echo "[OK]   $name (rgb_only)"
+        else
+            echo "[FAIL] $name" >&2
+            return 1
+        fi
+    elif tar -xzf "$archive" -C "$V1_DIR"; then
         touch "$marker"
         echo "[OK]   $name"
     else
@@ -68,7 +86,7 @@ extract_one() {
     fi
 }
 export -f extract_one
-export V1_DIR MARK_DIR TRUST_EXISTING_DIRS
+export V1_DIR MARK_DIR TRUST_EXISTING_DIRS RGB_ONLY
 
 status=0
 find "$SRC_DIR" -maxdepth 1 -type f -name '*.tar.gz' -print0 \
@@ -76,23 +94,35 @@ find "$SRC_DIR" -maxdepth 1 -type f -name '*.tar.gz' -print0 \
 
 DONE=$(find "$MARK_DIR" -maxdepth 1 -type f -name '*.done' | wc -l | tr -d ' ')
 CLIPS=$(find "$V1_DIR" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
-NO_ANNO=0
-while IFS= read -r -d '' clip; do
-    [[ -d "$clip/anno" ]] || NO_ANNO=$((NO_ANNO + 1))
-done < <(find "$V1_DIR" -mindepth 1 -maxdepth 1 -type d -print0)
-
-echo "================ Bench2Drive unpack summary ================"
-echo " archives (.tar.gz) : $TOTAL"
-echo " extracted (.done)  : $DONE"
-echo " clip dirs in v1/   : $CLIPS"
-echo " clips without anno/: $NO_ANNO"
-echo "============================================================"
+if [[ "$RGB_ONLY" == "1" ]]; then
+    NO_RGB=0
+    while IFS= read -r -d '' clip; do
+        [[ -d "$clip/camera/rgb_front" ]] || NO_RGB=$((NO_RGB + 1))
+    done < <(find "$V1_DIR" -mindepth 1 -maxdepth 1 -type d -print0)
+    echo "================ Bench2Drive unpack summary (RGB_ONLY=1) ================"
+    echo " archives (.tar.gz)      : $TOTAL"
+    echo " extracted (.done)       : $DONE"
+    echo " clip dirs in v1/        : $CLIPS"
+    echo " clips without rgb_front : $NO_RGB"
+    echo "========================================================================="
+else
+    NO_ANNO=0
+    while IFS= read -r -d '' clip; do
+        [[ -d "$clip/anno" ]] || NO_ANNO=$((NO_ANNO + 1))
+    done < <(find "$V1_DIR" -mindepth 1 -maxdepth 1 -type d -print0)
+    echo "================ Bench2Drive unpack summary ================"
+    echo " archives (.tar.gz) : $TOTAL"
+    echo " extracted (.done)  : $DONE"
+    echo " clip dirs in v1/   : $CLIPS"
+    echo " clips without anno/: $NO_ANNO"
+    echo "============================================================"
+fi
 
 if [[ "$status" -ne 0 || "$DONE" -lt "$TOTAL" ]]; then
     echo "[ERROR] Some archives failed to extract; re-run this script to resume." >&2
     exit 1
 fi
-if [[ "$NO_ANNO" -ne 0 ]]; then
+if [[ "$RGB_ONLY" != "1" && "${NO_ANNO:-0}" -ne 0 ]]; then
     echo "[WARN] $NO_ANNO clip dir(s) in $V1_DIR have no anno/ subdirectory." >&2
 fi
 
